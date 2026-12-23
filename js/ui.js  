@@ -1,0 +1,134 @@
+/* TeenCall — الواجهة والأزرار والإعدادات */
+function showView(v) {
+  ["home", "friends", "calls", "profile"].forEach(k => { $("view-" + k).hidden = k !== v; });
+  document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("on", b.dataset.view === v));
+}
+document.querySelectorAll("#nav button").forEach(b => b.onclick = () => { sfx.tap(); showView(b.dataset.view); });
+
+/* أزرار المكالمة */
+$("muteBtn").onclick = () => { if (!stream) return; const t = stream.getAudioTracks()[0]; if (!t) return; t.enabled = !t.enabled; $("muteBtn").setAttribute("aria-pressed", String(!t.enabled)); $("muteBtn").innerHTML = t.enabled ? ICON.mic : ICON.micOff; sfx.tap(); };
+$("camBtn").onclick = () => { if (!stream) return; const t = stream.getVideoTracks()[0]; if (!t) return; t.enabled = !t.enabled; $("camBtn").setAttribute("aria-pressed", String(!t.enabled)); $("camBtn").innerHTML = t.enabled ? ICON.cam : ICON.camOff; sfx.tap(); };
+$("flipBtn").onclick = async () => {
+  if (!stream) return;
+  const old = stream.getVideoTracks()[0]; if (!old) return;
+  facing = facing === "user" ? "environment" : "user";
+  try {
+    const ns = await navigator.mediaDevices.getUserMedia({ video: Object.assign({ facingMode: facing }, Q[prefs.quality]), audio: false });
+    const nt = ns.getVideoTracks()[0];
+    if (call && call.peerConnection) { const sender = call.peerConnection.getSenders().find(s => s.track && s.track.kind === "video"); if (sender) await sender.replaceTrack(nt); }
+    old.stop(); stream.removeTrack(old); stream.addTrack(nt);
+    $("pipVideo").srcObject = stream; if (mode === "check" || swapped) $("mainVideo").srcObject = stream;
+    sfx.tap();
+  } catch (e) { facing = facing === "user" ? "environment" : "user"; toast("تبديل الكاميرا غير متاح على هذا الجهاز.", "warn"); }
+};
+$("filterBtn").onclick = () => { applyFilter(filterIdx + 1, true); toast("فلتر: " + FILTERS[filterIdx].n, "info"); sfx.tap(); };
+document.querySelectorAll(".rbtn").forEach(b => b.onclick = () => { popReact(b.dataset.e); dcSend({ t: "react", e: b.dataset.e }); sfx.tap(); });
+$("hangBtn").onclick = () => { const wasCheck = mode === "check"; finish(wasCheck ? "انتهى فحص الجهاز." : "أنهيت المكالمة.", "info", wasCheck ? null : "مكتملة"); };
+$("pipWrap").onclick = () => { if (!remoteStream && mode !== "check") return; swapped = !swapped; const a = swapped ? stream : (remoteStream || stream), b = swapped ? (remoteStream || stream) : stream; $("mainVideo").srcObject = a; $("pipVideo").srcObject = b; sfx.tap(); };
+$("outCancel").onclick = () => { try { if (call) call.close(); } catch (_) {} finish("ألغيت المكالمة.", "info", "ملغاة"); };
+$("inAccept").onclick = accept;
+$("inDecline").onclick = decline;
+
+/* الأصدقاء */
+function renderContacts() {
+  const q = slug($("cSearch").value) || "";
+  const list = contacts.filter(c => !q || c.name.includes(q));
+  $("cList").innerHTML = ""; $("cEmpty").hidden = list.length > 0;
+  list.forEach(c => {
+    const last = recents.find(r => r.name === c.name);
+    const it = document.createElement("div"); it.className = "item";
+    it.innerHTML = '<div class="avatar">' + esc(initial(c.name)) + '</div><div class="meta"><b>' + esc(c.name) + '</b><span>' + (last ? ("آخر مكالمة " + ago(last.at)) : "لم تتصل به بعد") + '</span></div><div class="acts"><button class="mini" title="صوتي">' + ICON.phone + '</button><button class="mini v" title="فيديو">' + ICON.vid + '</button><button class="mini d" title="حذف">' + ICON.trash + '</button></div>';
+    const btns = it.querySelectorAll(".mini");
+    btns[0].onclick = () => startCall(c.name, false);
+    btns[1].onclick = () => startCall(c.name, true);
+    btns[2].onclick = () => {
+      const idx = contacts.indexOf(c); contacts.splice(idx, 1); store.set("tc_contacts", contacts); renderContacts();
+      toast("حُذف «" + c.name + "».", "warn", { label: "تراجع", fn: () => { contacts.splice(Math.min(idx, contacts.length), 0, c); store.set("tc_contacts", contacts); renderContacts(); } });
+    };
+    $("cList").appendChild(it);
+  });
+}
+$("cAdd").onclick = () => {
+  const n = slug($("cName").value);
+  if (!n) return toast("اكتب معرفاً صحيحاً (إنجليزي/أرقام).", "warn");
+  if (n === myName) return toast("هذا معرفك أنت!", "warn");
+  if (contacts.some(c => c.name === n)) return toast("الصديق موجود بالفعل.", "warn");
+  contacts.unshift({ name: n, at: Date.now() }); store.set("tc_contacts", contacts);
+  $("cName").value = ""; renderContacts(); sfx.tap(); toast("أُضيف «" + n + "».", "ok");
+};
+$("cSearch").oninput = renderContacts;
+
+/* سجل المكالمات */
+function renderRecents() {
+  $("rList").innerHTML = ""; $("rEmpty").hidden = recents.length > 0; $("rClear").hidden = recents.length === 0;
+  recents.forEach(r => {
+    const it = document.createElement("div"); it.className = "item";
+    const st = r.status === "مكتملة" ? "var(--lime)" : r.status === "لم يرد" ? "var(--amber)" : "var(--red)";
+    it.innerHTML = '<div class="avatar" style="background:var(--surface2);border:1px solid var(--line);color:var(--gold)">' + (r.video ? ICON.vid : ICON.phone) + '</div><div class="meta"><b>' + (r.dir === "in" ? "📥" : "📤") + " " + esc(r.name) + '</b><span>' + ago(r.at) + " · " + (r.video ? "فيديو" : "صوت") + ' · <span style="color:' + st + '">' + esc(r.status) + '</span>' + (r.dur ? " · " + fmt(r.dur) : "") + '</span></div><button class="mini v" title="معاودة">' + ICON.phone + '</button>';
+    it.querySelector(".mini").onclick = () => startCall(r.name, r.video);
+    $("rList").appendChild(it);
+  });
+}
+$("rClear").onclick = () => {
+  const old = recents.slice(); recents = []; store.set("tc_recents", recents); renderRecents();
+  toast("مُسح السجل.", "warn", { label: "تراجع", fn: () => { recents = old; store.set("tc_recents", recents); renderRecents(); } });
+};
+
+/* الهوية والمشاركة */
+$("copyBtn").onclick = async () => { try { await navigator.clipboard.writeText(myId); toast("نُسخ المعرف.", "ok"); } catch (e) { toast("معرفك: " + myId, "info"); } };
+$("shareBtn").onclick = async () => {
+  const url = location.href.split("#")[0];
+  const text = "انضم إليّ في TeenCall: " + url + " — معرفي: " + myId;
+  if (navigator.share) { try { await navigator.share({ title: "TeenCall", text, url }); } catch (e) {} }
+  else { try { await navigator.clipboard.writeText(text); toast("نُسخت الدعوة كاملة.", "ok"); } catch (e) { toast(text, "info"); } }
+};
+$("checkBtn").onclick = deviceCheck;
+
+/* صورة الملف الشخصي */
+$("pfPick").onclick = () => $("pfFile").click();
+$("pfFile").onchange = e => {
+  const f = e.target.files && e.target.files[0]; if (!f) return;
+  const img = new Image(); const url = URL.createObjectURL(f);
+  img.onload = () => {
+    const c = document.createElement("canvas"); c.width = 128; c.height = 128;
+    const x = c.getContext("2d"); const s = Math.min(img.width, img.height);
+    x.drawImage(img, (img.width - s) / 2, (img.height - s) / 2, s, s, 0, 0, 128, 128);
+    prefs.avatar = c.toDataURL("image/jpeg", .82); URL.revokeObjectURL(url);
+    applyPrefs(); setAvatarEl($("avatarBox"), myName); setAvatarEl($("pfAvatar"), myName);
+    store.set("tc_prefs", prefs); toast("تم تحديث صورتك الشخصية.", "ok");
+  };
+  img.onerror = () => { URL.revokeObjectURL(url); toast("تعذر قراءة الصورة.", "err"); };
+  img.src = url; e.target.value = "";
+};
+$("pfRemove").onclick = () => { prefs.avatar = null; applyPrefs(); setAvatarEl($("avatarBox"), myName); setAvatarEl($("pfAvatar"), myName); store.set("tc_prefs", prefs); toast("أُزيلت الصورة.", "info"); };
+
+/* التفضيلات والثيم */
+function applyPrefs() {
+  $("qualitySel").value = prefs.quality; $("ringSel").value = String(prefs.ring);
+  $("mirrorTgl").setAttribute("aria-checked", String(prefs.mirror));
+  $("motionTgl").setAttribute("aria-checked", String(prefs.motion));
+  document.body.classList.toggle("no-motion", prefs.motion);
+  document.body.dataset.theme = prefs.theme;
+  $("themeBtn").innerHTML = prefs.theme === "dark" ? ICON.sun : ICON.moon;
+  $("pipVideo").className = prefs.mirror ? "" : "nomirror";
+  $("soundBtn").innerHTML = prefs.sound ? ICON.vol : ICON.volOff;
+  $("soundBtn").setAttribute("aria-pressed", String(prefs.sound));
+  if (master) master.gain.value = prefs.sound ? 1 : 0;
+  store.set("tc_prefs", prefs);
+}
+$("qualitySel").onchange = e => { prefs.quality = e.target.value; applyPrefs(); toast("الجودة الجديدة تُطبق على المكالمة القادمة.", "info"); };
+$("ringSel").onchange = e => { prefs.ring = +e.target.value; applyPrefs(); melody(); toast("هذه رنّتك الجديدة عند ورود مكالمة.", "info"); };
+$("mirrorTgl").onclick = () => { prefs.mirror = !prefs.mirror; applyPrefs(); };
+$("motionTgl").onclick = () => { prefs.motion = !prefs.motion; applyPrefs(); };
+$("themeBtn").onclick = () => { prefs.theme = prefs.theme === "dark" ? "light" : "dark"; applyPrefs(); sfx.tap(); };
+$("soundBtn").onclick = () => { audio(); prefs.sound = !prefs.sound; applyPrefs(); if (prefs.sound) sfx.tap(); toast(prefs.sound ? "الأصوات مفعّلة." : "تم كتم كل الأصوات.", "info"); };
+
+/* ربط عام وبدء التشغيل */
+$("joinBtn").onclick = join;
+$("nameInput").addEventListener("keydown", e => { if (e.key === "Enter") join(); });
+$("nameInput").addEventListener("input", () => { $("nameHint").className = "hint"; $("nameHint").textContent = "أحرف إنجليزية وأرقام وشرطات فقط — سيصبح هذا معرفك الذي يتصل به أصدقاؤك."; });
+$("bannerRetry").onclick = () => { $("banner").hidden = true; if (peer) { try { peer.destroy(); } catch (_) {} } initPeer(myName); };
+window.addEventListener("pagehide", () => { ringStop(); if (timerInt) clearInterval(timerInt); stopStream(); try { if (peer) peer.destroy(); } catch (_) {} });
+if (window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches) prefs.motion = true;
+applyPrefs(); renderContacts(); renderRecents();
+setTimeout(() => { $("splash").classList.add("done"); }, prefs.motion ? 350 : 1500);
